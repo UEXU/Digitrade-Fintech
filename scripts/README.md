@@ -25,8 +25,12 @@ Requires `.env` at the repo root with:
 ```
 VITE_SUPABASE_URL=...
 VITE_SUPABASE_ANON_KEY=...
+SUPABASE_SECRET_KEY=sb_secret_...   # needed for writes; anon is read-only on translations
 GEMINI_API_KEY=...
 ```
+
+`.env` is git-ignored. Never put `SUPABASE_SECRET_KEY` or `GEMINI_API_KEY` in Vercel
+or behind a `VITE_` prefix: anything Vite bundles is public.
 
 ### Usage
 

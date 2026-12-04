@@ -26,7 +26,12 @@ load_dotenv()
 SUPABASE_URL = (
     os.environ["VITE_SUPABASE_URL"].rstrip("/").removesuffix("/rest/v1")
 )
-SUPABASE_KEY = os.environ["VITE_SUPABASE_ANON_KEY"]
+# The translations table is read-only for anon visitors, so writes need the
+# project's secret key (sb_secret_..., Dashboard -> Settings -> API Keys).
+# Keep it in your local .env only; never prefix it with VITE_.
+SUPABASE_KEY = os.environ.get("SUPABASE_SECRET_KEY") or os.environ["VITE_SUPABASE_ANON_KEY"]
+if not os.environ.get("SUPABASE_SECRET_KEY") and "--dry-run" not in sys.argv:
+    sys.exit("SUPABASE_SECRET_KEY is not set: the anon key can no longer write to translations.")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY") or os.environ["VITE_GEMINI_API_KEY"]
 
 JSON_VALUED_CONFIG_KEYS = {
