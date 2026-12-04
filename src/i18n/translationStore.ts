@@ -1,10 +1,8 @@
-import { GoogleGenAI } from '@google/genai';
 import { supabase } from '../lib/supabase';
 import { cyrb53 } from './hash';
 
 const FLUSH_DELAY_MS = 80;
 const MAX_BATCH_SIZE = 40;
-const MODEL = 'gemini-2.5-flash-lite';
 
 type Status = 'pending' | 'resolved' | 'failed';
 
@@ -16,24 +14,11 @@ class TranslationStore {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private locale = 'zh';
   private version = 0;
-  private ai: GoogleGenAI | null = null;
-
-  constructor() {
-    const key =
-      (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GEMINI_API_KEY) ||
-      (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY);
-    if (key && key !== 'MY_GEMINI_API_KEY') {
-      try {
-        this.ai = new GoogleGenAI({ apiKey: key });
-      } catch (e) {
-        console.warn('Failed to init Gemini client', e);
-      }
-    }
-  }
 
   setLocale(locale: string) {
-    if (this.locale !== locale) {
-      this.locale = locale;
+    const next = locale?.toLowerCase().startsWith('en') ? 'en' : locale;
+    if (this.locale !== next) {
+      this.locale = next;
       this.notify();
     }
   }
@@ -101,17 +86,17 @@ class TranslationStore {
         .in('source_hash', hashes)
         .eq('locale', targetLocale);
 
-      const hashToTranslation = new Map<string, string>();
+      const hashToRow = new Map<string, { source_text: string; translated_text: string }>();
       cached?.forEach((row: any) => {
         if (row.source_text && row.translated_text) {
-          hashToTranslation.set(row.source_hash, row.translated_text);
+          hashToRow.set(row.source_hash, row);
         }
       });
 
       const missing: string[] = [];
       batch.forEach((source) => {
-        const hash = cyrb53(source);
-        const hit = hashToTranslation.get(hash);
+        const row = hashToRow.get(cyrb53(source));
+        const hit = row && row.source_text === source ? row.translated_text : undefined;
         if (hit) {
           this.cache.set(`${targetLocale}:${source}`, hit);
           this.status.set(`${targetLocale}:${source}`, 'resolved');
@@ -121,66 +106,41 @@ class TranslationStore {
       });
 
       if (missing.length > 0) {
-        const translations = await this.callGemini(missing, targetLocale);
-        const rows: any[] = [];
+        // Translated server-side by the `translate` Edge Function, which also
+        // writes the cache. The Gemini key never reaches the browser.
+        const translations = await this.translateRemote(missing, targetLocale);
         translations.forEach((translated, idx) => {
           const source = missing[idx];
-          if (!source || !translated) return;
-          this.cache.set(`${targetLocale}:${source}`, translated);
-          this.status.set(`${targetLocale}:${source}`, 'resolved');
-          rows.push({
-            source_hash: cyrb53(source),
-            locale: targetLocale,
-            source_text: source,
-            translated_text: translated,
-          });
+          if (!source) return;
+          if (translated) {
+            this.cache.set(`${targetLocale}:${source}`, translated);
+            this.status.set(`${targetLocale}:${source}`, 'resolved');
+          } else {
+            this.status.set(`${targetLocale}:${source}`, 'failed');
+          }
         });
-        if (rows.length > 0) {
-          supabase.from('translations').upsert(rows, { onConflict: 'source_hash,locale' }).then(({ error }) => {
-            if (error) console.warn('translation cache write failed', error);
-          });
-        }
       }
     } catch (err) {
       console.error('Translation batch failed', err);
-      batch.forEach((t) => this.status.set(`${targetLocale}:${t}`, 'failed'));
+      batch.forEach((t) => {
+        if (this.status.get(`${targetLocale}:${t}`) === 'pending') {
+          this.status.set(`${targetLocale}:${t}`, 'failed');
+        }
+      });
     }
 
     this.notify();
   }
 
-  private async callGemini(texts: string[], targetLocale: string): Promise<string[]> {
-    if (!this.ai) {
-      console.warn('Gemini client not initialized; returning source text');
-      return texts;
-    }
-
-    const targetName = targetLocale === 'en' ? 'English' : targetLocale;
-    const prompt = `You are a professional translator for a Sino-Australia B2B consulting firm marketing site. Translate the following Chinese texts to ${targetName}.
-
-Rules:
-- Preserve newline characters (\\n) and any markdown formatting exactly.
-- Keep ALL phrases inside quotation marks "" but render the quotes as standard ASCII quotes.
-- Tone: confident, professional, consulting-grade. Avoid overly literal translation.
-- Translate proper nouns like 数贸融 as "Digitrade".
-- Return ONLY a JSON array of strings in the same order as input, with no commentary, no markdown fences.
-
-Input (JSON array of source strings):
-${JSON.stringify(texts)}`;
-
-    const response: any = await this.ai.models.generateContent({
-      model: MODEL,
-      contents: prompt,
+  private async translateRemote(texts: string[], targetLocale: string): Promise<(string | null)[]> {
+    const { data, error } = await supabase.functions.invoke<{ translations: (string | null)[] }>('translate', {
+      body: { texts, locale: targetLocale },
     });
-
-    const text: string = response?.text || response?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const match = text.match(/\[[\s\S]*\]/);
-    if (!match) throw new Error('Gemini returned malformed response');
-    const parsed = JSON.parse(match[0]);
-    if (!Array.isArray(parsed) || parsed.length !== texts.length) {
-      throw new Error('Gemini response length mismatch');
+    if (error) throw error;
+    if (!data || !Array.isArray(data.translations) || data.translations.length !== texts.length) {
+      throw new Error('translate function returned an unexpected response');
     }
-    return parsed.map((s) => String(s));
+    return data.translations;
   }
 }
 
